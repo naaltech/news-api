@@ -72,3 +72,24 @@ test('Yeniden deneme başarılıysa yeni liste kaydedilir', async t => {
     assert.equal((await response.json()).data[0].id, 3);
     assert.equal(store.get('news_cache_20_detailed').data[0].id, 3);
 });
+
+test('Fotoğrafı eksik haber önce çekilir, süre dolunca diğerleri önceki fotoğrafını korur', async t => {
+    const store = setup(t, 360);
+    const { data } = store.get('news_cache_40_detailed');
+    const rows = Array.from({ length: 12 }, (_, i) => ({ SIRAID: String(i + 1), BASLIK: 'Haber', LINK: `/${i + 1}.html`, BASLANGICTARIHI: '15/12/2026' }));
+    const url = id => `https://nevzatayazal.meb.k12.tr/${id}.html`;
+    // Son haber dışında hepsinin fotoğrafı var; canlıdaki gibi metinleri boş
+    data.splice(0, data.length, ...rows.slice(0, 11).map((_, i) => ({ id: i + 1, url: url(i + 1), icerik: null, resim: url(i + 1) + '.jpg', resimler: [] })), { id: 12, url: url(12), icerik: null, resim: null, resimler: [] });
+    const pages = [];
+    fetch.mock.mockImplementation(async (target, init) => {
+        if (init.method === 'POST') return Response.json({ data: rows });
+        pages.push(String(target));
+        if (pages.length > 1) throw new Error('süre doldu');
+        return new Response('<meta property="og:image" content="/yeni.jpg">');
+    });
+    const { data: haberler } = await (await request('/api/haberler?limit=40')).json();
+    assert.equal(pages[0], url(12));
+    assert.deepEqual(haberler.map(h => h.id), rows.map(r => Number(r.SIRAID)));
+    assert.equal(haberler[0].resim, url(1) + '.jpg');
+    assert.equal(haberler[11].resim, 'https://nevzatayazal.meb.k12.tr/yeni.jpg');
+});

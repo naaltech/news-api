@@ -194,6 +194,11 @@ function parseNewsDetail(html) {
     return detay;
 }
 
+// Haberin fotoğrafı daha önce alınmış mı (yalnız fotoğraftan oluşan haberlerin metni boştur)
+function hasPhoto(haber) {
+    return Boolean(haber && (haber.resim || haber.resimler?.length));
+}
+
 // Tek bir haberin detay sayfasını çek (PDF duyurularında sayfa yok)
 async function enrichWithDetail(haber, signal, previous) {
     if (!haber.url.endsWith('.html')) {
@@ -267,9 +272,18 @@ async function fetchNews(options = {}) {
         // Detay isteniyorsa sayfaları küçük gruplar halinde çek
         if (detay) {
             const signal = AbortSignal.timeout(6000);
-            const previous = new Map(backup?.map(item => [item.id, item]));
-            for (let i = 0; i < haberler.length; i += DETAY_ESZAMANLI) {
-                await Promise.all(haberler.slice(i, i + DETAY_ESZAMANLI).map(item =>
+            const previous = new Map();
+            for (const item of [...(full?.data || []), ...(cached?.data || [])]) {
+                if (!hasPhoto(previous.get(item.id))) previous.set(item.id, item);
+            }
+            // Süre yetmezse eksik kalanlar hep aynı eski haberler olmasın: fotoğrafı alınmamış haberler önce çekilir.
+            // Diğerleri süre dolsa da önceki ayrıntısını korur.
+            const queue = [
+                ...haberler.filter(item => !hasPhoto(previous.get(item.id))),
+                ...haberler.filter(item => hasPhoto(previous.get(item.id)))
+            ];
+            for (let i = 0; i < queue.length; i += DETAY_ESZAMANLI) {
+                await Promise.all(queue.slice(i, i + DETAY_ESZAMANLI).map(item =>
                     enrichWithDetail(item, signal, previous.get(item.id))));
             }
         }
