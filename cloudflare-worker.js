@@ -3,12 +3,14 @@
 
 // Cache ayarları
 const CACHE_TTL = 300; // 5 dakika (saniye)
+const BACKUP_TTL = 7 * 24 * 60 * 60; // Son geçerli liste en fazla bir hafta saklanır
 const CACHE_KEY_PREFIX = 'news_cache_';
-const STALE_TTL = 60 * 60 * 24 * 30; // Kaynak site erişilemezse son başarılı veri 30 gün saklanır
-const FETCH_RETRIES = 3;
 
 // Kaynak site ayarları
 const MEB_BASE_URL = 'https://nevzatayazal.meb.k12.tr';
+// Okul sitesi Cloudflare Worker IP'lerine HTTP 525 verdiği için istekler VPS'teki aktarıcıdan geçer.
+// MEB_RELAY_KEY (wrangler secret) tanımlı değilse doğrudan okul sitesine gidilir.
+const MEB_RELAY_URL = 'https://api.naal.org.tr/v1/meb';
 const HABERLER_KATEGORI = '94171';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
 const DEFAULT_LIMIT = 20;
@@ -17,19 +19,14 @@ const DETAY_ESZAMANLI = 5; // Aynı anda çekilecek detay sayfası sayısı
 const ICERIK_UZUNLUK = 500;
 
 // Cache helper fonksiyonları
-async function getCachedData(key, allowStale = false) {
+async function getCachedData(key) {
     try {
         if (typeof NEWS_CACHE !== 'undefined') {
             // KV store'dan veri al
             const cached = await NEWS_CACHE.get(key, 'json');
-            if (cached && cached.timestamp) {
-                const now = Date.now();
-                const cacheTime = new Date(cached.timestamp).getTime();
-
-                // Cache süresi kontrol et (allowStale: kaynak çökünce eski veri de kabul)
-                if (allowStale || (now - cacheTime) < (CACHE_TTL * 1000)) {
-                    return cached.data;
-                }
+            if (Array.isArray(cached?.data) && cached.data.length &&
+                Date.now() - Date.parse(cached.timestamp) < BACKUP_TTL * 1000) {
+                return cached;
             }
         }
     } catch (error) {
@@ -46,7 +43,7 @@ async function setCachedData(key, data) {
                 data: data,
                 timestamp: new Date().toISOString()
             };
-            await NEWS_CACHE.put(key, JSON.stringify(cacheData), { expirationTtl: STALE_TTL });
+            await NEWS_CACHE.put(key, JSON.stringify(cacheData), { expirationTtl: BACKUP_TTL });
         }
     } catch (error) {
         console.log('Cache yazma hatası:', error);
@@ -113,28 +110,19 @@ function parseTurkishDate(day, month, year, hour = '00', minute = '00') {
     return isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-// Geçici hatalarda (525/5xx, bağlantı hatası) birkaç kez tekrar dene
-async function fetchWithRetry(url, init) {
-    let lastError;
-    for (let attempt = 1; attempt <= FETCH_RETRIES; attempt++) {
-        try {
-            const response = await fetch(url, init);
-            if (response.status < 500 && response.status !== 429) {
-                return response;
-            }
-            lastError = new Error(`HTTP ${response.status}`);
-        } catch (error) {
-            lastError = error;
-        }
-        if (attempt < FETCH_RETRIES) {
-            await new Promise(resolve => setTimeout(resolve, 300 * attempt));
-        }
+// Okul sitesine giden istek: anahtar tanımlıysa aktarıcı üzerinden
+function mebFetch(url, init = {}) {
+    if (typeof MEB_RELAY_KEY === 'undefined' || !MEB_RELAY_KEY || !url.startsWith(MEB_BASE_URL)) {
+        return fetch(url, init);
     }
-    throw lastError;
+    return fetch(MEB_RELAY_URL + url.slice(MEB_BASE_URL.length), {
+        ...init,
+        headers: { ...init.headers, 'X-Relay-Key': MEB_RELAY_KEY }
+    });
 }
 
 // Haber listesini MEB sitesinin liste sayfasının kullandığı JSON uç noktasından çek
-async function fetchNewsList(limit) {
+async function fetchNewsList(limit, signal) {
     const body = new URLSearchParams({
         draw: '1',
         start: '0',
@@ -145,13 +133,11 @@ async function fetchNewsList(limit) {
         'order[0][dir]': 'desc'
     });
 
-    const response = await fetchWithRetry(`${MEB_BASE_URL}/tema/icerik_listele_ajax.php`, {
+    const response = await mebFetch(`${MEB_BASE_URL}/tema/icerik_listele_ajax.php`, {
         method: 'POST',
+        signal,
         headers: {
             'User-Agent': USER_AGENT,
-            'Accept': 'application/json, text/javascript, */*; q=0.01',
-            'Accept-Language': 'tr-TR,tr;q=0.9',
-            'Origin': MEB_BASE_URL,
             'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
             'X-Requested-With': 'XMLHttpRequest',
             'Referer': `${MEB_BASE_URL}/icerikler/listele_${HABERLER_KATEGORI}_Haberler`
@@ -164,13 +150,8 @@ async function fetchNewsList(limit) {
     }
 
     // Sunucu JSON'u text/html olarak döndürüyor
-    let json;
-    try {
-        json = JSON.parse(await response.text());
-    } catch (error) {
-        throw new Error('Kaynak site JSON yerine başka bir yanıt döndürdü (erişim engeli olabilir)');
-    }
-    if (!Array.isArray(json.data)) {
+    const json = JSON.parse(await response.text());
+    if (!Array.isArray(json.data) || !json.data.length) {
         throw new Error('Haber listesi beklenen formatta değil');
     }
 
@@ -214,13 +195,14 @@ function parseNewsDetail(html) {
 }
 
 // Tek bir haberin detay sayfasını çek (PDF duyurularında sayfa yok)
-async function enrichWithDetail(haber) {
+async function enrichWithDetail(haber, signal, previous) {
     if (!haber.url.endsWith('.html')) {
         return;
     }
 
     try {
-        const detayResponse = await fetchWithRetry(haber.url, {
+        const detayResponse = await mebFetch(haber.url, {
+            signal,
             headers: { 'User-Agent': USER_AGENT }
         });
 
@@ -230,9 +212,15 @@ async function enrichWithDetail(haber) {
             haber.tarih = detay.tarih || haber.tarih;
             haber.resim = haber.resim || detay.resim || null;
             haber.resimler = [...new Set([...haber.resimler, ...detay.resimler])];
+            return;
         }
     } catch (error) {
-        console.log(`Detay alınamadı: ${haber.baslik}`);
+        console.log(`Detay alınamadı: ${haber.id}`);
+    }
+    if (previous && previous.url === haber.url) {
+        haber.icerik ||= previous.icerik;
+        haber.resim ||= previous.resim;
+        haber.resimler = [...new Set([...haber.resimler, ...previous.resimler])];
     }
 }
 
@@ -241,15 +229,24 @@ async function fetchNews(options = {}) {
     const limit = Math.min(Math.max(parseInt(options.limit, 10) || DEFAULT_LIMIT, 1), MAX_LIMIT);
     const detay = options.detay !== false;
 
-    // Cache kontrolü
+    // Aynı ayrıntı düzeyindeki tam liste daha küçük istekleri de karşılar.
     const cacheKey = createCacheKey({ limit, detay });
-    const cachedData = await getCachedData(cacheKey);
-    if (cachedData) {
-        return cachedData;
+    const cached = await getCachedData(cacheKey);
+    const full = limit === MAX_LIMIT ? null : await getCachedData(createCacheKey({ limit: MAX_LIMIT, detay }));
+    const latest = !cached || (full && full.timestamp > cached.timestamp) ? full : cached;
+    const backup = latest?.data.slice(0, limit);
+    if (latest && Date.now() - Date.parse(latest.timestamp) < CACHE_TTL * 1000) {
+        return backup;
     }
 
     try {
-        const satirlar = await fetchNewsList(limit);
+        let satirlar;
+        try {
+            satirlar = await fetchNewsList(limit, AbortSignal.timeout(3000));
+        } catch (error) {
+            // Geçici bağlantı hatalarında listeyi bir kez daha dene.
+            satirlar = await fetchNewsList(limit, AbortSignal.timeout(3000));
+        }
         const cekilmeTarihi = new Date().toISOString();
 
         const haberler = satirlar.slice(0, limit).map(satir => {
@@ -269,8 +266,11 @@ async function fetchNews(options = {}) {
 
         // Detay isteniyorsa sayfaları küçük gruplar halinde çek
         if (detay) {
+            const signal = AbortSignal.timeout(6000);
+            const previous = new Map(backup?.map(item => [item.id, item]));
             for (let i = 0; i < haberler.length; i += DETAY_ESZAMANLI) {
-                await Promise.all(haberler.slice(i, i + DETAY_ESZAMANLI).map(enrichWithDetail));
+                await Promise.all(haberler.slice(i, i + DETAY_ESZAMANLI).map(item =>
+                    enrichWithDetail(item, signal, previous.get(item.id))));
             }
         }
 
@@ -280,26 +280,12 @@ async function fetchNews(options = {}) {
         return haberler;
 
     } catch (error) {
-        // Kaynak site yanıt vermiyorsa son başarılı veriyi sun, sayfa boş kalmasın
-        const staleData = await getCachedData(cacheKey, true) || await getAnyCachedData();
-        if (staleData) {
-            console.log(`Eski cache sunuldu: ${error.message}`);
-            return staleData.slice(0, limit);
+        if (backup) {
+            console.warn('MEB listesi alınamadı, son geçerli liste kullanılıyor', error.message);
+            return backup;
         }
         throw new Error(`Haber çekme başarısız: ${error.message}`);
     }
-}
-
-// İstenen limit/detay anahtarı yoksa, herhangi bir başarılı cache kaydını kullan
-async function getAnyCachedData() {
-    for (const key of [`${CACHE_KEY_PREFIX}${MAX_LIMIT}_detailed`, `${CACHE_KEY_PREFIX}${DEFAULT_LIMIT}_detailed`,
-        `${CACHE_KEY_PREFIX}${MAX_LIMIT}_simple`, `${CACHE_KEY_PREFIX}${DEFAULT_LIMIT}_simple`]) {
-        const data = await getCachedData(key, true);
-        if (data) {
-            return data;
-        }
-    }
-    return null;
 }
 
 // Database formatında döndürme
@@ -463,6 +449,15 @@ async function handleRequest(request) {
         'Access-Control-Allow-Headers': 'Content-Type',
     };
 
+    function markFreshness(haberler) {
+        const fetched = haberler[0]?.cekilmeTarihi;
+        if (fetched && Date.now() - Date.parse(fetched) >= CACHE_TTL * 1000) {
+            corsHeaders['X-News-Stale'] = 'true';
+            corsHeaders['Access-Control-Expose-Headers'] = 'X-News-Stale';
+            corsHeaders['Cache-Control'] = 'no-store';
+        }
+    }
+
     // OPTIONS request için
     if (request.method === 'OPTIONS') {
         return new Response(null, {
@@ -512,6 +507,7 @@ async function handleRequest(request) {
             };
 
             const haberler = await fetchNewsForDatabase(options);
+            markFreshness(haberler);
               // RSS formatı isteniyorsa - LinkedIn uyumlu
             if (format === 'rss') {
                 const rssData = convertToRSS(haberler, { feedUrl: url.href });
@@ -559,6 +555,7 @@ async function handleRequest(request) {
             };
 
             const haberler = await fetchNewsForDatabase(options);
+            markFreshness(haberler);
             const rssData = convertToRSS(haberler, { feedUrl: `${url.origin}/rss` });
 
             return new Response(rssData, {
@@ -580,6 +577,7 @@ async function handleRequest(request) {
             };
 
             const haberler = await fetchNewsForDatabase(options);
+            markFreshness(haberler);
             const rssData = convertToRSS(haberler, { feedUrl: `${url.origin}/rss` });
 
             // RSS doğrulama bilgileri

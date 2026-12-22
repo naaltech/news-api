@@ -129,7 +129,8 @@ Each news object contains the following fields:
 
 - **TTL**: 5 minutes (300 seconds)
 - **Storage**: Cloudflare KV Store
-- **Keys**: `news_cache_{limit}_{detay_level}`, expiring after the TTL
+- **Keys**: `news_cache_{limit}_{detay_level}`
+- **Fallback**: After five minutes the Worker retries a failed list request once. If MEB remains unavailable, it serves the last successful result for up to seven days with `X-News-Stale: true` and `Cache-Control: no-store`. The original `cekilmeTarihi` is preserved. A 40-item result can serve smaller requests at the same detail level.
 
 ### Cache Benefits
 
